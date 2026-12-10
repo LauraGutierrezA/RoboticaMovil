@@ -64,11 +64,31 @@ import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.parameter import Parameter, parameter_value_to_python
-from rclpy.parameter_client import AsyncParameterClient
+try:
+    from rclpy.parameter_client import AsyncParameterClient
+except ImportError:                    # Humble (Raspberry del carro real) no lo trae
+    from rcl_interfaces.srv import GetParameters, SetParameters
+
+    class AsyncParameterClient:
+        """Lo mínimo que usa este nodo, con los servicios de parámetros estándar."""
+
+        def __init__(self, node, remoto):
+            self.c_get = node.create_client(GetParameters, f'/{remoto}/get_parameters')
+            self.c_set = node.create_client(SetParameters, f'/{remoto}/set_parameters')
+
+        def services_are_ready(self):
+            return self.c_get.service_is_ready() and self.c_set.service_is_ready()
+
+        def get_parameters(self, nombres):
+            return self.c_get.call_async(GetParameters.Request(names=list(nombres)))
+
+        def set_parameters(self, prms):
+            return self.c_set.call_async(
+                SetParameters.Request(parameters=[p.to_parameter_msg() for p in prms]))
 from rclpy.qos import qos_profile_sensor_data
 from geometry_msgs.msg import Twist
 from nav_msgs.msg import Odometry
-from sensor_msgs.msg import Image
+from sensor_msgs.msg import CompressedImage, Image
 from std_msgs.msg import Bool, Float64, Int32
 import numpy as np
 
@@ -138,12 +158,15 @@ class NodoVolanteWeb(Node):
         dp('carpeta_cert', '~/.volante_web')
         dp('aviso_url_s', 10.0)          # [s] reimprimir la URL al final del arranque (0 = no)
         dp('cam_topico', '/image_raw')
+        dp('real', False)                # True: carro de verdad (no hay /ground_truth de Gazebo)
+        dp('ip', '')                     # IP que se anuncia en el log ('' = detectarla)
         dp('cam_fps', 15.0)              # [Hz] tope de cuadros enviados al celular
         dp('cam_calidad', 70)            # calidad JPEG (0-100)
         gp = lambda n: self.get_parameter(n).value  # noqa: E731
         self.v_max, self.w_max = gp('v_max'), gp('w_max')
         self.reversa_como_carro = gp('reversa_como_carro')
         self.timeout = gp('timeout')
+        self.real = gp('real')
         self.dt_odom = 1.0 / gp('muestreo_odom')
 
         self.lock = threading.Lock()
@@ -187,6 +210,7 @@ class NodoVolanteWeb(Node):
         self.create_subscription(Float64, '/aeb/ttc_min', self.cb_ttc, 10)
         self.create_subscription(Int32, '/vuelta', self.cb_vuelta, 10)
         self.create_subscription(Image, gp('cam_topico'), self.cb_cam, sd)
+        self.create_subscription(CompressedImage, gp('cam_topico') + '/compressed', self.cb_cam, sd)
         for n in ('error', 'dist', 'd_obj'):
             self.create_subscription(Float64, f'/wall/{n}', lambda m, n=n: self.cb_wall(n, m), 10)
         self.pc_wall = AsyncParameterClient(self, 'wall_follow')
@@ -200,7 +224,7 @@ class NodoVolanteWeb(Node):
         ctx.load_cert_chain(cert, key)
         self.servidor.socket = ctx.wrap_socket(self.servidor.socket, server_side=True)
         threading.Thread(target=self.servidor.serve_forever, daemon=True).start()
-        self.url = f"https://{ip_local()}:{gp('puerto')}"
+        self.url = f"https://{gp('ip') or ip_local()}:{gp('puerto')}"
         self.get_logger().info(
             f"Consola lista → abrir en el celular: {self.url}  "
             f"(publica en {gp('topico')} solo desde la pestaña Operación)")
@@ -334,11 +358,12 @@ class NodoVolanteWeb(Node):
     # ================================================================ wall / AEB / vueltas
     def cb_wall(self, n, m):
         self.wall_ult[n] = m.data
-        if n != 'error' or not self.gt_hist:
+        if n != 'error' or not (self.gt_hist or self.real):
             return
+        t = self.gt_hist[-1][0] if self.gt_hist else time.monotonic()
         def cm(x):
             return round(x * 100, 1) if x is not None and math.isfinite(x) else None
-        pt = dict(t=round(self.gt_hist[-1][0], 2), e=cm(m.data),
+        pt = dict(t=round(t, 2), e=cm(m.data),
                   D=cm(self.wall_ult.get('dist')), o=cm(self.wall_ult.get('d_obj')))
         with self.lock:
             self.wall_pts.append(pt)
@@ -408,6 +433,8 @@ class NodoVolanteWeb(Node):
             self.cam_cond.notify_all()
 
     def jpeg(self, m):
+        if isinstance(m, CompressedImage):       # carro real: ya viene en JPEG
+            return bytes(m.data)
         ch = {'rgb8': 3, 'bgr8': 3, 'rgba8': 4, 'bgra8': 4, 'mono8': 1}.get(m.encoding)
         if ch is None:
             raise ValueError(f'encoding no soportado: {m.encoding}')
@@ -520,7 +547,11 @@ class NodoVolanteWeb(Node):
                 q = parse_qs(u.query)
                 try:
                     if u.path in ('/', '/index.html'):
-                        self.responder(200, PAGINA.encode(), 'text/html; charset=utf-8')
+                        pag = PAGINA
+                        if nodo.real:            # sin pose real no hay con qué comparar la odometría
+                            for a in ('<button data-v="odo"', '<div class="paso"><i>4</i>'):
+                                pag = pag.replace(a, a.replace(' ', ' style="display:none" ', 1))
+                        self.responder(200, pag.encode(), 'text/html; charset=utf-8')
                     elif u.path == '/datos':
                         self.responder(200, nodo.datos(int(q.get('odom', ['0'])[0]),
                                                        int(q.get('wall', ['0'])[0])))

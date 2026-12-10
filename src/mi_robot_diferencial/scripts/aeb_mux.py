@@ -71,12 +71,15 @@ Uso (lo lanza robot_yahboom.launch.py con modo:=teleop|auto):
     ros2 run mi_robot_diferencial aeb_mux.py --ros-args -p use_sim_time:=true -p modo:=teleop
 """
 import math
+import signal
+import time
 
 import numpy as np
 import rclpy
 from rclpy.executors import ExternalShutdownException
 from rclpy.node import Node
 from rclpy.qos import qos_profile_sensor_data
+from rclpy.signals import SignalHandlerOptions
 from sensor_msgs.msg import LaserScan
 from nav_msgs.msg import Odometry
 from geometry_msgs.msg import Twist
@@ -109,6 +112,9 @@ class AEBNode(Node):
         dp('timeout_scan', 0.5)         # [s] sin LiDAR no se avanza
         dp('ttc_tope', 10.0)            # [s] tope de /aeb/ttc_min para graficar
         dp('rate', 20.0)                # [Hz] lazo de control
+        # Tope final de velocidad, venga de donde venga el comando (0 = sin tope, como en Gazebo).
+        dp('v_lim', 0.0)                # [m/s]
+        dp('w_lim', 0.0)                # [rad/s]
 
         self.modo = self.p('modo')
         if self.modo not in ('teleop', 'auto'):
@@ -252,6 +258,11 @@ class AEBNode(Node):
         v_cmd = w_cmd = 0.0
         if self.t_cmd is not None and (timeout <= 0.0 or t - self.t_cmd <= timeout):
             v_cmd, w_cmd = self.cmd.linear.x, self.cmd.angular.z
+        v_lim, w_lim = self.p('v_lim'), self.p('w_lim')
+        if v_lim > 0.0:
+            v_cmd = max(-v_lim, min(v_lim, v_cmd))
+        if w_lim > 0.0:
+            w_cmd = max(-w_lim, min(w_lim, w_cmd))
 
         # 2) AEB
         out = Twist()
@@ -312,7 +323,14 @@ class AEBNode(Node):
 
 
 def main():
-    rclpy.init()
+    # Sin los manejadores de señal de rclpy: con ellos, Ctrl+C cierra el contexto ANTES del finally,
+    # el cero de abajo no sale y el carro real se queda con el último comando.
+    rclpy.init(signal_handler_options=SignalHandlerOptions.NO)
+
+    def terminar(*_):
+        raise KeyboardInterrupt
+    signal.signal(signal.SIGINT, terminar)
+    signal.signal(signal.SIGTERM, terminar)
     node = AEBNode()
     try:
         rclpy.spin(node)
@@ -320,7 +338,9 @@ def main():
         pass
     finally:
         try:
-            node.pub_cmd.publish(Twist())   # dejar el robot quieto al salir
+            for _ in range(5):              # dejar el robot quieto al salir
+                node.pub_cmd.publish(Twist())
+                time.sleep(0.05)
         except Exception:  # noqa: BLE001
             pass
         node.destroy_node()
