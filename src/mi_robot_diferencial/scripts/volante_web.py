@@ -40,6 +40,12 @@ HTTPS: los navegadores solo entregan el acelerómetro en contexto seguro. El nod
 certificado autofirmado la primera vez (requiere `openssl`); en el celular hay que aceptar la
 advertencia una vez.
 
+Modo VR (Meta Quest): https://<IP>:8443/vr  (enlace "🥽 VR" arriba en la consola). La cámara se ve
+pegada a la vista; la cabeza mueve los servos de la cámara (/servo_s1 = giro, /servo_s2 = arriba/abajo,
+std_msgs/Int32 en grados); un volante transparente se sujeta con los agarres de los dos controles
+(su ángulo hace de `giro` del celular) y los gatillos aceleran (derecho) o dan reversa (izquierdo).
+Usa el mismo /cmd que el celular: mismo AEB, mismo timeout.
+
 Uso:
   ros2 launch mi_robot_diferencial robot_yahboom.launch.py pista:=competencia volante:=true
   ros2 launch mi_robot_diferencial robot_yahboom.launch.py pista:=competencia modo:=auto volante:=true
@@ -199,8 +205,12 @@ class NodoVolanteWeb(Node):
         self.cam_msg, self.cam_n = None, 0
         self.cam_fps, self.cam_q = gp('cam_fps'), int(gp('cam_calidad'))
         self.cam_clientes = 0
+        self.t_foto = -math.inf                  # último pedido de /foto (VR)
+        self.servos = None
 
         self.pub = self.create_publisher(Twist, gp('topico'), 10)
+        self.pub_s1 = self.create_publisher(Int32, '/servo_s1', 10)   # cámara del Yahboom: giro
+        self.pub_s2 = self.create_publisher(Int32, '/servo_s2', 10)   # cámara del Yahboom: arriba/abajo
         sd = qos_profile_sensor_data
         self.create_subscription(Odometry, '/ground_truth', self.cb_gt, sd)
         self.create_subscription(Odometry, '/odom', self.cb_dd, sd)
@@ -424,9 +434,30 @@ class NodoVolanteWeb(Node):
         self.wall_activo = modo == 'auto'
         self.get_logger().warn(f'Modo cambiado desde la consola: {modo.upper()}')
 
+    # ================================================================ servos de la cámara (VR)
+    def mover_camara(self, s1, s2):
+        """Grados; rangos del Yahboom: S1 [-90, 90], S2 [-90, 20] (fuera de rango no se mueve)."""
+        s = (max(-90, min(90, int(round(float(s1))))), max(-90, min(20, int(round(float(s2))))))
+        if s == self.servos:
+            return s
+        self.servos = s
+        self.pub_s1.publish(Int32(data=s[0]))
+        self.pub_s2.publish(Int32(data=s[1]))
+        return s
+
+    def foto(self, visto):
+        """Último cuadro en JPEG, esperando hasta 1 s a que haya uno distinto de `visto`."""
+        self.t_foto = time.monotonic()
+        with self.cam_cond:
+            self.cam_cond.wait_for(lambda: self.cam_msg is not None and self.cam_n != visto, timeout=1.0)
+            m, n = self.cam_msg, self.cam_n
+        if m is None or n == visto:
+            return None, n
+        return self.jpeg(m), n
+
     # ================================================================ cámara
     def cb_cam(self, m):
-        if self.cam_clientes <= 0:
+        if self.cam_clientes <= 0 and time.monotonic() - self.t_foto > 2.0:
             return                               # nadie mirando: no guardar
         with self.cam_cond:
             self.cam_msg, self.cam_n = m, self.cam_n + 1
@@ -557,6 +588,20 @@ class NodoVolanteWeb(Node):
                                                        int(q.get('wall', ['0'])[0])))
                     elif u.path == '/video':
                         self.video()
+                    elif u.path == '/vr':
+                        self.responder(200, PAGINA_VR.encode(), 'text/html; charset=utf-8')
+                    elif u.path == '/foto':
+                        j, n = nodo.foto(int(q.get('n', ['-1'])[0]))
+                        if j is None:
+                            self.responder(204, b'', 'text/plain')
+                        else:
+                            self.send_response(200)
+                            self.send_header('Content-Type', 'image/jpeg')
+                            self.send_header('Content-Length', str(len(j)))
+                            self.send_header('Cache-Control', 'no-store')
+                            self.send_header('X-Cuadro', str(n))
+                            self.end_headers()
+                            self.wfile.write(j)
                     elif u.path == '/wall':
                         self.responder(200, dict(ok=True, valores=nodo.wall_leer(),
                                                  grupos=[[g, [[n, s, a] for n, _, s, a in ps]]
@@ -581,6 +626,10 @@ class NodoVolanteWeb(Node):
                     elif self.path == '/modo':
                         nodo.cambiar_modo(self.cuerpo().get('modo'))
                         self.responder(200, dict(ok=True))
+                    elif self.path == '/camara':
+                        d = self.cuerpo()
+                        s1, s2 = nodo.mover_camara(d.get('s1', 0), d.get('s2', 0))
+                        self.responder(200, dict(ok=True, s1=s1, s2=s2))
                     elif self.path == '/reiniciar':
                         nodo.reiniciar_graficas()
                         self.responder(200, dict(ok=True))
@@ -675,6 +724,7 @@ button{font:inherit;color:inherit}
 #estado{font:600 .78rem var(--mono);letter-spacing:.08em;display:flex;align-items:center;gap:7px;white-space:nowrap}
 #estado i{width:8px;height:8px;border-radius:50%;background:var(--rojo);box-shadow:0 0 10px var(--rojo)}
 #estado.ok i{background:var(--verde);box-shadow:0 0 10px var(--verde)}
+#vrlink{color:var(--txt);text-decoration:none;border:1px solid var(--line);border-radius:9px;padding:5px 10px;font-size:.82rem;background:var(--panel)}
 #tabs{flex:1;display:flex;justify-content:center;gap:4px;background:var(--panel);border:1px solid var(--line);
   border-radius:12px;padding:3px;overflow-x:auto}
 #tabs button{border:0;background:none;color:var(--mut);padding:6px 12px;border-radius:9px;font-size:.82rem;
@@ -822,6 +872,7 @@ input[type=range]::-moz-range-thumb{width:22px;height:22px;border-radius:50%;bac
       <button data-v="odo"><b>4</b>Odometría</button>
       <button data-v="wall"><b>5</b>Wall following</button>
     </div>
+    <a id="vrlink" href="/vr">🥽 VR</a>
     <span id="aebchip">AEB</span>
     <span id="modo">—</span>
     <div id="vw">v 0.00 · ω 0.00</div>
@@ -1257,6 +1308,378 @@ document.querySelectorAll('[data-modo]').forEach(b => b.onclick = async () => {
 """
 
 
+# ==================================================================== página VR (Meta Quest)
+# WebGL2 + WebXR sin librerías: el WiFi del carro no tiene internet (no hay CDN).
+PAGINA_VR = r"""<!DOCTYPE html>
+<html lang="es"><head>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>MicroROS · VR</title>
+<style>
+:root{--bg:#070b1f;--panel:#0e1533;--line:#1e2a5c;--txt:#e8ecff;--mut:#8790b8;--azul:#1f5af0;--azul2:#53AAFF;
+      --rojo:#F33F3F;--verde:#4CC64E;--rosa:#B35488;--ambar:#f5b83d;--mono:ui-monospace,SFMono-Regular,Menlo,monospace}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--txt);font:15px/1.45 system-ui,sans-serif;padding:22px;
+     display:grid;grid-template-columns:minmax(0,1.2fr) minmax(0,1fr);gap:18px;min-height:100vh}
+@media (max-width:900px){body{grid-template-columns:1fr}}
+.card{background:var(--panel);border:1px solid var(--line);border-radius:14px;padding:16px}
+h1{margin:0 0 4px;font-size:1.5rem} h3{margin:0 0 10px;font-size:1rem;color:var(--azul2)}
+.mut{color:var(--mut);font-size:.85rem}
+#prev{width:100%;aspect-ratio:4/3;object-fit:contain;background:#000;border-radius:10px;display:block}
+.btn{border:1px solid var(--line);background:#16204a;color:var(--txt);border-radius:10px;padding:10px 16px;font-size:1rem;cursor:pointer}
+.btn.pri{background:linear-gradient(135deg,var(--azul),var(--azul2));border:0;font-weight:600}
+.btn:disabled{opacity:.4}
+#entrar{font-size:1.2rem;padding:16px 30px;width:100%;margin:12px 0}
+.fila{display:flex;justify-content:space-between;align-items:center;gap:10px;margin:8px 0}
+input[type=range]{width:100%}
+table{width:100%;border-collapse:collapse;font-size:.9rem} td{padding:5px 4px;border-top:1px solid var(--line)}
+td:first-child{color:var(--azul2);white-space:nowrap;font-family:var(--mono);font-size:.82rem}
+#estado{font-family:var(--mono);font-size:.85rem;min-height:1.3em}
+.seg{margin-top:10px;padding:10px;border-radius:10px;background:#3a0d16;border:1px solid var(--rojo);font-size:.85rem}
+a{color:var(--azul2)}
+</style></head><body>
+<div>
+  <div class="card">
+    <h1>🥽 Modo VR</h1>
+    <div class="mut">Ábrelo en el navegador del Quest (misma red que el robot). <a href="/">← volver a la consola</a></div>
+    <button class="btn pri" id="entrar" disabled>Comprobando WebXR…</button>
+    <div id="estado"></div>
+    <img id="prev" src="/video" alt="">
+  </div>
+</div>
+<div style="display:flex;flex-direction:column;gap:18px">
+  <div class="card">
+    <h3>Controles dentro de VR</h3>
+    <table>
+      <tr><td>Agarres (grip)</td><td>Sostienen el volante. Con las dos manos el giro sale del ángulo entre ellas; con una, de su posición alrededor del centro. Al soltar, el volante vuelve al centro.</td></tr>
+      <tr><td>Gatillo derecho</td><td>Acelerar (cuanto más lo aprietas, más rápido).</td></tr>
+      <tr><td>Gatillo izquierdo</td><td>Reversa.</td></tr>
+      <tr><td>Botón A</td><td>Recentrar: el volante frente a ti y "mirar al frente" = cámara al frente.</td></tr>
+      <tr><td>Botón X</td><td>Cámara fija / sigue la cabeza.</td></tr>
+      <tr><td>Cabeza</td><td>Mueve la cámara: girar = servo S1, arriba/abajo = servo S2.</td></tr>
+    </table>
+    <div class="seg">El robot solo se mueve con un gatillo apretado y todo pasa por el AEB. Si te quitas el visor o sales de VR, el robot se detiene y la cámara vuelve al centro. En modo Autónomo el volante no mueve el robot.</div>
+  </div>
+  <div class="card">
+    <h3>Ajustes (se guardan en el visor)</h3>
+    <div class="fila"><span>Giro del volante para ω máx</span><b id="gm-v"></b></div>
+    <input type="range" id="gm" min="30" max="90" step="5">
+    <div class="fila"><label><input type="checkbox" id="inv1"> Invertir S1 (izquierda/derecha)</label></div>
+    <div class="fila"><label><input type="checkbox" id="inv2"> Invertir S2 (arriba/abajo)</label></div>
+    <div class="mut">Si al girar la cabeza a la izquierda la cámara gira a la derecha, marca "Invertir S1". Igual con S2.</div>
+  </div>
+</div>
+<script>
+'use strict';
+const $ = id => document.getElementById(id);
+const store = {
+  get(k, d){ try { const v = localStorage.getItem('vr_' + k); return v === null ? d : JSON.parse(v); } catch(_){ return d; } },
+  set(k, v){ try { localStorage.setItem('vr_' + k, JSON.stringify(v)); } catch(_){} } };
+const cfg = { giroMax: store.get('giroMax', 90), inv1: store.get('inv1', false), inv2: store.get('inv2', false), cabeza: true };
+$('gm').value = cfg.giroMax; $('gm-v').textContent = cfg.giroMax + '°';
+$('gm').oninput = e => { cfg.giroMax = +e.target.value; store.set('giroMax', cfg.giroMax); $('gm-v').textContent = cfg.giroMax + '°'; };
+['inv1', 'inv2'].forEach(k => { $(k).checked = cfg[k]; $(k).onchange = e => { cfg[k] = e.target.checked; store.set(k, cfg[k]); }; });
+const post = (url, d) => fetch(url, {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(d)});
+const clamp = (x, a, b) => Math.max(a, Math.min(b, x));
+const DEG = 180 / Math.PI;
+const envolver = a => ((a + 180) % 360 + 360) % 360 - 180;     // grados a (-180, 180]
+
+// ------------------------------------------------------------ matrices 4x4 (columna mayor, como WebXR)
+const M = {
+  I(){ const m = new Float32Array(16); m[0] = m[5] = m[10] = m[15] = 1; return m; },
+  mul(a, b){ const o = new Float32Array(16);
+    for (let c = 0; c < 4; c++) for (let r = 0; r < 4; r++){
+      let s = 0; for (let k = 0; k < 4; k++) s += a[k*4 + r] * b[c*4 + k]; o[c*4 + r] = s; }
+    return o; },
+  T(x, y, z){ const m = M.I(); m[12] = x; m[13] = y; m[14] = z; return m; },
+  S(x, y, z){ const m = M.I(); m[0] = x; m[5] = y; m[10] = z; return m; },
+  Rx(a){ const m = M.I(), c = Math.cos(a), s = Math.sin(a); m[5] = c; m[6] = s; m[9] = -s; m[10] = c; return m; },
+  Ry(a){ const m = M.I(), c = Math.cos(a), s = Math.sin(a); m[0] = c; m[2] = -s; m[8] = s; m[10] = c; return m; },
+  Rz(a){ const m = M.I(), c = Math.cos(a), s = Math.sin(a); m[0] = c; m[1] = s; m[4] = -s; m[5] = c; return m; },
+  // inversa de una transformación rígida (rotación + traslación)
+  invRig(m){ const o = M.I();
+    for (let i = 0; i < 3; i++) for (let j = 0; j < 3; j++) o[j*4 + i] = m[i*4 + j];
+    for (let i = 0; i < 3; i++) o[12 + i] = -(o[i]*m[12] + o[4 + i]*m[13] + o[8 + i]*m[14]);
+    return o; },
+  punto(m, p){ return [m[0]*p[0] + m[4]*p[1] + m[8]*p[2] + m[12], m[1]*p[0] + m[5]*p[1] + m[9]*p[2] + m[13],
+                       m[2]*p[0] + m[6]*p[1] + m[10]*p[2] + m[14]]; },
+};
+const of = m => [-m[8], -m[9], -m[10]];                       // hacia dónde mira (−z local)
+const yawDe = f => Math.atan2(-f[0], -f[2]);                   // positivo = a la izquierda
+
+// ------------------------------------------------------------ volante: geometría pura (se prueba aparte)
+const VOL = {
+  R: 0.17,                       // radio del aro [m]
+  adelante: 0.42, abajo: 0.33,   // dónde queda respecto a la cabeza al recentrar [m]
+  incl: -30 / DEG,               // inclinación: la parte de arriba se aleja, como en un carro
+  M: null, Minv: null,
+  colocar(cab){                  // cab = matriz de la cabeza
+    const f = of(cab), yaw = yawDe(f), h = Math.hypot(f[0], f[2]) || 1;
+    const c = [cab[12] + f[0]/h*VOL.adelante, cab[13] - VOL.abajo, cab[14] + f[2]/h*VOL.adelante];
+    VOL.M = M.mul(M.T(...c), M.mul(M.Ry(yaw), M.Rx(VOL.incl)));
+    VOL.Minv = M.invRig(VOL.M);
+  },
+  local(p){ return M.punto(VOL.Minv, p); },   // punto del mundo -> plano del volante (x der, y arriba)
+  // ángulo [°] que define el agarre: dos manos = recta entre ellas; una = mano respecto al centro
+  angulo(izq, der){
+    if (izq && der){ const a = VOL.local(izq), b = VOL.local(der); return Math.atan2(b[1] - a[1], b[0] - a[0]) * DEG; }
+    const p = izq || der; if (!p) return null;
+    const a = VOL.local(p); return Math.atan2(a[1], a[0]) * DEG;
+  },
+};
+// estado del giro: theta > 0 = volante girado a la derecha (horario visto por ti)
+const GIRO = { theta: 0, agarre: 0, phi0: 0, th0: 0,
+  paso(izq, der, dt, max){
+    const k = (izq ? 1 : 0) + (der ? 2 : 0), phi = VOL.angulo(izq, der);
+    if (k !== GIRO.agarre){ GIRO.agarre = k; if (phi !== null){ GIRO.phi0 = phi; GIRO.th0 = GIRO.theta; } }
+    if (phi === null){                                    // suelto: vuelve al centro
+      GIRO.theta *= Math.max(0, 1 - dt * 6); if (Math.abs(GIRO.theta) < 0.3) GIRO.theta = 0; return GIRO.theta; }
+    const t = GIRO.th0 - envolver(phi - GIRO.phi0);        // horario = el ángulo matemático baja
+    GIRO.theta = clamp(t, -max, max);
+    if (GIRO.theta !== t){ GIRO.phi0 = phi; GIRO.th0 = GIRO.theta; }   // tope: sin "juego" al volver
+    return GIRO.theta;
+  } };
+
+// ------------------------------------------------------------ cámara del robot con la cabeza
+const CAB = { yaw0: 0, pitch0: 0,
+  centrar(cab, conPitch){ const f = of(cab); CAB.yaw0 = yawDe(f); CAB.pitch0 = conPitch ? Math.asin(clamp(f[1], -1, 1)) : 0; },
+  servos(cab){
+    if (!cfg.cabeza) return [0, 0];
+    const f = of(cab);
+    const yaw = envolver((yawDe(f) - CAB.yaw0) * DEG), pitch = (Math.asin(clamp(f[1], -1, 1)) - CAB.pitch0) * DEG;
+    return [Math.round(clamp((cfg.inv1 ? -1 : 1) * yaw, -90, 90)),      // rangos del Yahboom
+            Math.round(clamp((cfg.inv2 ? -1 : 1) * pitch, -90, 20))];
+  } };
+if (typeof module !== 'undefined') module.exports = { M, VOL, GIRO, CAB, cfg };   // pruebas en node
+
+// ------------------------------------------------------------ WebGL
+let gl, prog, U = {}, mallas = {}, texVideo, texHud, hudCanvas, aspecto = 0.75;
+const VS = `#version 300 es
+in vec3 aP; in vec3 aN; in vec2 aT; uniform mat4 uPVM, uM; out vec3 vN; out vec2 vT;
+void main(){ vN = mat3(uM) * aN; vT = aT; gl_Position = uPVM * vec4(aP, 1.0); }`;
+const FS = `#version 300 es
+precision mediump float; in vec3 vN; in vec2 vT; uniform vec4 uC; uniform int uTex; uniform sampler2D uS; out vec4 o;
+void main(){
+  if (uTex == 1){ o = texture(uS, vT); o.a *= uC.a; return; }
+  float l = 0.55 + 0.45 * max(dot(normalize(vN), normalize(vec3(0.3, 1.0, 0.6))), 0.0);
+  o = vec4(uC.rgb * l, uC.a); }`;
+function compilar(){
+  const sh = (t, s) => { const x = gl.createShader(t); gl.shaderSource(x, s); gl.compileShader(x);
+    if (!gl.getShaderParameter(x, gl.COMPILE_STATUS)) throw new Error(gl.getShaderInfoLog(x)); return x; };
+  prog = gl.createProgram(); gl.attachShader(prog, sh(gl.VERTEX_SHADER, VS)); gl.attachShader(prog, sh(gl.FRAGMENT_SHADER, FS));
+  gl.linkProgram(prog); if (!gl.getProgramParameter(prog, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(prog));
+  ['uPVM', 'uM', 'uC', 'uTex', 'uS'].forEach(n => U[n] = gl.getUniformLocation(prog, n));
+}
+function malla(P, N, T, I){
+  const vao = gl.createVertexArray(); gl.bindVertexArray(vao);
+  [[P, 3, 'aP'], [N, 3, 'aN'], [T, 2, 'aT']].forEach(([d, n, nom]) => {
+    const b = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, b); gl.bufferData(gl.ARRAY_BUFFER, new Float32Array(d), gl.STATIC_DRAW);
+    const loc = gl.getAttribLocation(prog, nom); gl.enableVertexAttribArray(loc); gl.vertexAttribPointer(loc, n, gl.FLOAT, false, 0, 0); });
+  const ib = gl.createBuffer(); gl.bindBuffer(gl.ELEMENT_ARRAY_BUFFER, ib); gl.bufferData(gl.ELEMENT_ARRAY_BUFFER, new Uint16Array(I), gl.STATIC_DRAW);
+  gl.bindVertexArray(null); return { vao, n: I.length };
+}
+function toro(R, r, nu, nv){         // en el plano XY, eje Z
+  const P = [], N = [], T = [], I = [];
+  for (let i = 0; i <= nu; i++) for (let j = 0; j <= nv; j++){
+    const u = i / nu * 2 * Math.PI, v = j / nv * 2 * Math.PI, cu = Math.cos(u), su = Math.sin(u), cv = Math.cos(v), sv = Math.sin(v);
+    P.push((R + r*cv)*cu, (R + r*cv)*su, r*sv); N.push(cv*cu, cv*su, sv); T.push(i/nu, j/nv); }
+  for (let i = 0; i < nu; i++) for (let j = 0; j < nv; j++){
+    const a = i*(nv + 1) + j, b = a + nv + 1; I.push(a, b, a + 1, b, b + 1, a + 1); }
+  return malla(P, N, T, I);
+}
+function esfera(n){
+  const P = [], N = [], T = [], I = [];
+  for (let i = 0; i <= n; i++) for (let j = 0; j <= 2*n; j++){
+    const t = i / n * Math.PI, p = j / (2*n) * 2 * Math.PI, x = Math.sin(t)*Math.cos(p), y = Math.cos(t), z = Math.sin(t)*Math.sin(p);
+    P.push(x, y, z); N.push(x, y, z); T.push(j/(2*n), i/n); }
+  for (let i = 0; i < n; i++) for (let j = 0; j < 2*n; j++){
+    const a = i*(2*n + 1) + j, b = a + 2*n + 1; I.push(a, b, a + 1, b, b + 1, a + 1); }
+  return malla(P, N, T, I);
+}
+function caja(){
+  const P = [], N = [], T = [], I = [];
+  const caras = [[0, 1, 2], [0, -1, 2], [1, 1, 0], [1, -1, 0], [2, 1, 1], [2, -1, 1]];
+  caras.forEach(([e, s, o], k) => { const a = (e + 1) % 3, b = (e + 2) % 3;
+    [[-1, -1], [1, -1], [1, 1], [-1, 1]].forEach(([u, v]) => { const p = [0, 0, 0], q = [0, 0, 0];
+      p[e] = 0.5*s; p[a] = 0.5*u*s; p[b] = 0.5*v; q[e] = s; P.push(...p); N.push(...q); T.push(0, 0); });
+    I.push(k*4, k*4 + 1, k*4 + 2, k*4, k*4 + 2, k*4 + 3); });
+  return malla(P, N, T, I);
+}
+// cuadro de -0.5..0.5; la v=0 arriba (las imágenes vienen de arriba hacia abajo)
+const cuadro = () => malla([-.5, -.5, 0, .5, -.5, 0, .5, .5, 0, -.5, .5, 0], [0, 0, 1, 0, 0, 1, 0, 0, 1, 0, 0, 1],
+                           [0, 1, 1, 1, 1, 0, 0, 0], [0, 1, 2, 0, 2, 3]);
+function textura(){
+  const t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, 1, 1, 0, gl.RGBA, gl.UNSIGNED_BYTE, new Uint8Array([10, 14, 30, 255]));
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  return t;
+}
+function dibujar(m, PV, M_, color, tex){
+  gl.uniformMatrix4fv(U.uPVM, false, M.mul(PV, M_)); gl.uniformMatrix4fv(U.uM, false, M_);
+  gl.uniform4fv(U.uC, color); gl.uniform1i(U.uTex, tex ? 1 : 0);
+  if (tex){ gl.activeTexture(gl.TEXTURE0); gl.bindTexture(gl.TEXTURE_2D, tex); gl.uniform1i(U.uS, 0); }
+  gl.bindVertexArray(m.vao); gl.drawElements(gl.TRIANGLES, m.n, gl.UNSIGNED_SHORT, 0);
+}
+
+// ------------------------------------------------------------ estado del robot (servidor)
+const EST = { v: 0, w: 0, modo: '—', aeb: false, s: [0, 0], red: true };
+let sesion = null, ref = null, tPrev = 0, tCmd = 0, tCam = 0, tHud = 0, enVuelo = false, enVueloCam = false;
+let ultServos = [999, 999], botA = false, botX = false, fotoNueva = null;
+
+async function enviarCmd(d){
+  if (enVuelo) return; enVuelo = true;
+  try { const c = await (await post('/cmd', d)).json(); EST.v = c.v; EST.w = c.w; EST.modo = c.modo || '—'; EST.red = true; }
+  catch(_){ EST.red = false; }
+  enVuelo = false;
+}
+async function enviarServos(s){
+  if (enVueloCam) return; enVueloCam = true;
+  try { await post('/camara', {s1: s[0], s2: s[1]}); ultServos = s; } catch(_){}
+  enVueloCam = false;
+}
+async function bucleDatos(){
+  while (sesion){
+    try { const d = await (await fetch('/datos?odom=1000000000&wall=1000000000')).json(); EST.aeb = d.aeb; EST.modo = d.modo || '—'; }
+    catch(_){}
+    await new Promise(r => setTimeout(r, 400));
+  }
+}
+async function bucleFoto(){
+  let n = -1;
+  while (sesion){
+    try {
+      const r = await fetch('/foto?n=' + n);
+      if (r.status === 200){ n = +r.headers.get('X-Cuadro'); const bm = await createImageBitmap(await r.blob());
+                             if (fotoNueva) fotoNueva.close(); fotoNueva = bm; }
+      else await new Promise(r => setTimeout(r, 300));
+    } catch(_){ await new Promise(r => setTimeout(r, 500)); }
+  }
+}
+function pintarHud(){
+  const c = hudCanvas.getContext('2d'), W = hudCanvas.width, H = hudCanvas.height;
+  c.clearRect(0, 0, W, H); c.fillStyle = 'rgba(7,11,31,0.72)'; c.beginPath(); c.roundRect(0, 0, W, H, 28); c.fill();
+  c.font = 'bold 44px ui-monospace,monospace'; c.textBaseline = 'middle';
+  c.fillStyle = '#e8ecff'; c.fillText(`v ${EST.v.toFixed(2)}  ω ${EST.w.toFixed(2)}`, 28, H*0.3);
+  c.font = '34px ui-monospace,monospace';
+  c.fillStyle = EST.modo === 'auto' ? '#f5b83d' : '#53AAFF';
+  c.fillText(EST.modo === 'auto' ? 'AUTÓNOMO (el volante no mueve)' : 'MANUAL', 28, H*0.72);
+  c.fillStyle = '#8790b8'; c.fillText(cfg.cabeza ? `cam ${EST.s[0]}° ${EST.s[1]}°` : 'cam fija', W - 300, H*0.72);
+  if (EST.aeb){ c.fillStyle = '#F33F3F'; c.font = 'bold 44px ui-monospace,monospace'; c.fillText('● AEB', W - 200, H*0.3); }
+  if (!EST.red){ c.fillStyle = '#F33F3F'; c.font = 'bold 44px ui-monospace,monospace'; c.fillText('SIN RED', W - 260, H*0.3); }
+  gl.bindTexture(gl.TEXTURE_2D, texHud); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, hudCanvas);
+}
+
+function cuadroXR(t, frame){
+  const s = frame.session; s.requestAnimationFrame(cuadroXR);
+  const pose = frame.getViewerPose(ref); if (!pose) return;
+  const dt = tPrev ? Math.min(0.1, (t - tPrev) / 1000) : 0; tPrev = t;
+  const cab = pose.transform.matrix;
+  if (!VOL.M){ VOL.colocar(cab); CAB.centrar(cab, false); }
+
+  // controles (gamepad "xr-standard": 0 gatillo, 1 agarre, 4 A/X)
+  const man = {};
+  for (const src of s.inputSources){
+    if (!src.gripSpace || !src.gamepad) continue;
+    const p = frame.getPose(src.gripSpace, ref); if (!p) continue;
+    const m = p.transform.matrix, b = src.gamepad.buttons;
+    man[src.handedness] = { pos: [m[12], m[13], m[14]], gat: b[0] ? b[0].value : 0,
+                            agarra: !!(b[1] && b[1].value > 0.5), boton: !!(b[4] && b[4].pressed) };
+  }
+  const L = man.left, R = man.right;
+  if (R && R.boton && !botA){ VOL.colocar(cab); CAB.centrar(cab, true); GIRO.agarre = -1; }   // A: recentrar
+  if (L && L.boton && !botX){ cfg.cabeza = !cfg.cabeza; }                                     // X: cámara fija
+  botA = !!(R && R.boton); botX = !!(L && L.boton);
+
+  const theta = GIRO.paso(L && L.agarra ? L.pos : null, R && R.agarra ? R.pos : null, dt, cfg.giroMax);
+  const gatD = R ? R.gat : 0, gatI = L ? L.gat : 0;
+  const visible = s.visibilityState === 'visible';
+  if (visible && t - tCmd > 50){
+    tCmd = t;
+    const adelante = gatD > 0.05, reversa = !adelante && gatI > 0.05;
+    enviarCmd({ giro: theta, adelante, reversa, acelerador: adelante ? gatD : gatI,
+                sensibilidad: cfg.giroMax, zona_muerta: 2, operar: true });
+  }
+  EST.s = CAB.servos(cab);
+  if (visible && t - tCam > 66 && (Math.abs(EST.s[0] - ultServos[0]) >= 1 || Math.abs(EST.s[1] - ultServos[1]) >= 1)){
+    tCam = t; enviarServos(EST.s);
+  }
+  if (fotoNueva){ aspecto = fotoNueva.height / fotoNueva.width;
+    gl.bindTexture(gl.TEXTURE_2D, texVideo); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, fotoNueva);
+    fotoNueva.close(); fotoNueva = null; }
+  if (t - tHud > 200){ tHud = t; pintarHud(); }
+
+  // ---- dibujo
+  const capa = s.renderState.baseLayer;
+  gl.bindFramebuffer(gl.FRAMEBUFFER, capa.framebuffer);
+  gl.clearColor(0.02, 0.03, 0.08, 1); gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
+  gl.useProgram(prog);
+  const Wv = 1.7;                                                     // video pegado a la cabeza, a 1.6 m
+  const mVideo = M.mul(cab, M.mul(M.T(0, 0.12, -1.6), M.S(Wv, Wv * aspecto, 1)));
+  const mHud = M.mul(cab, M.mul(M.T(0, 0.12 + Wv*aspecto/2 + 0.15, -1.6), M.S(0.9, 0.225, 1)));
+  const mVol = M.mul(VOL.M, M.Rz(-theta / DEG));
+  const verde = [0.30, 0.78, 0.31, 0.9], cian = [0.33, 0.67, 1.0, 0.75];
+  for (const view of pose.views){
+    const vp = capa.getViewport(view); gl.viewport(vp.x, vp.y, vp.width, vp.height);
+    const PV = M.mul(view.projectionMatrix, view.transform.inverse.matrix);
+    gl.disable(gl.BLEND); gl.enable(gl.DEPTH_TEST); gl.depthMask(true);
+    dibujar(mallas.cuadro, PV, mVideo, [1, 1, 1, 1], texVideo);
+    // manos: esfera donde está el control; al agarrar, otra sobre el aro
+    for (const h of [L, R]){ if (!h) continue;
+      dibujar(mallas.esfera, PV, M.mul(M.T(...h.pos), M.S(0.028, 0.028, 0.028)), h.agarra ? verde : cian); }
+    gl.enable(gl.BLEND); gl.blendFunc(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA); gl.depthMask(false);
+    dibujar(mallas.cuadro, PV, mHud, [1, 1, 1, 1], texHud);
+    // volante transparente
+    const blanco = [0.92, 0.94, 1.0, 0.33];
+    dibujar(mallas.aro, PV, mVol, blanco);
+    dibujar(mallas.cubo, PV, M.mul(mVol, M.S(0.05, 0.05, 0.03)), [0.70, 0.33, 0.53, 0.45]);             // centro
+    for (const a of [0, 180, 270]){                                                                     // radios
+      dibujar(mallas.cubo, PV, M.mul(mVol, M.mul(M.Rz(a / DEG), M.mul(M.T(VOL.R/2 + 0.012, 0, 0), M.S(VOL.R - 0.03, 0.022, 0.01)))), blanco); }
+    dibujar(mallas.esfera, PV, M.mul(mVol, M.mul(M.T(0, VOL.R, 0), M.S(0.016, 0.016, 0.016))), [0.95, 0.25, 0.25, 0.85]); // marca de arriba
+    for (const h of [L, R]){ if (!h || !h.agarra) continue;                                             // mano sobre el aro
+      const q = VOL.local(h.pos), a = Math.atan2(q[1], q[0]);
+      dibujar(mallas.esfera, PV, M.mul(VOL.M, M.mul(M.T(VOL.R*Math.cos(a), VOL.R*Math.sin(a), 0), M.S(0.022, 0.022, 0.022))), [0.30, 0.78, 0.31, 0.55]); }
+    gl.depthMask(true);
+  }
+}
+
+async function entrar(){
+  try {
+    const s = await navigator.xr.requestSession('immersive-vr');
+    sesion = s;
+    $('prev').removeAttribute('src');                       // el visor no carga dos videos a la vez
+    const lienzo = document.createElement('canvas');
+    gl = lienzo.getContext('webgl2', { xrCompatible: true, antialias: true });
+    compilar();
+    mallas = { cuadro: cuadro(), aro: toro(VOL.R, 0.013, 64, 12), esfera: esfera(10), cubo: caja() };
+    texVideo = textura(); texHud = textura();
+    hudCanvas = document.createElement('canvas'); hudCanvas.width = 1024; hudCanvas.height = 256;
+    s.updateRenderState({ baseLayer: new XRWebGLLayer(s, gl) });
+    ref = await s.requestReferenceSpace('local');
+    VOL.M = null; GIRO.theta = 0; GIRO.agarre = 0; ultServos = [999, 999]; tPrev = 0;
+    s.addEventListener('end', salir);
+    s.requestAnimationFrame(cuadroXR);
+    bucleFoto(); bucleDatos();
+  } catch(e){ $('estado').textContent = 'No se pudo entrar a VR: ' + e.message; sesion = null; }
+}
+function salir(){
+  sesion = null;
+  post('/camara', {s1: 0, s2: 0}).catch(() => {});        // cámara al centro (el robot ya se detiene solo)
+  $('prev').src = '/video?' + Date.now();
+  $('estado').textContent = 'Saliste de VR: robot detenido, cámara al centro.';
+}
+$('entrar').onclick = entrar;
+(async () => {
+  const b = $('entrar');
+  if (!window.isSecureContext){ b.textContent = 'Hace falta https://'; return; }
+  if (!navigator.xr){ b.textContent = 'Este navegador no tiene WebXR (usa el del Quest)'; return; }
+  if (!await navigator.xr.isSessionSupported('immersive-vr')){ b.textContent = 'VR no disponible en este dispositivo'; return; }
+  b.disabled = false; b.textContent = 'Entrar a VR';
+})();
+</script>
+</body></html>
+"""
+
+
 def main():
     rclpy.init()
     nodo = NodoVolanteWeb()
@@ -1267,6 +1690,8 @@ def main():
     finally:
         try:
             nodo.pub.publish(Twist())
+            nodo.servos = None
+            nodo.mover_camara(0, 0)
         except Exception:  # noqa: BLE001
             pass
         nodo.cerrar()
